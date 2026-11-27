@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
 from .db import Base, engine
-from .routers import auth, board, crew, field, permits, review, simulator
+from .routers import auth, board, crew, direction, field, permits, review, simulator
 from .seed import init_db
 
 settings = get_settings()
@@ -44,6 +44,7 @@ app.include_router(field.router)
 app.include_router(crew.router)
 app.include_router(review.router)
 app.include_router(simulator.router)
+app.include_router(direction.router)
 
 
 @app.get("/api/health", tags=["health"])

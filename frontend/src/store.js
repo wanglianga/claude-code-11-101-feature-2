@@ -65,3 +65,31 @@ export const CATEGORY_LABEL = {
   isolation: '隔离',
   entrance_notice: '入口告知',
 }
+
+// 方向切换办理独立态势（A/B 段互锁），由 DirectionSwitch 视图自行轮询
+export const dsStore = reactive({
+  state: null,
+  loading: false,
+  timer: null,
+})
+
+export async function refreshDs(silent = true) {
+  if (!silent) dsStore.loading = true
+  try {
+    const { data } = await api.get('/api/direction-switch/state')
+    dsStore.state = data
+  } finally {
+    dsStore.loading = false
+  }
+}
+
+export function startDsPolling() {
+  stopDsPolling()
+  refreshDs()
+  dsStore.timer = setInterval(() => refreshDs(), 2000)
+}
+
+export function stopDsPolling() {
+  if (dsStore.timer) clearInterval(dsStore.timer)
+  dsStore.timer = null
+}

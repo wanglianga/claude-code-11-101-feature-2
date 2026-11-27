@@ -8,8 +8,17 @@ const res = await fetch(process.env.BOARD_URL || 'http://127.0.0.1:8000/api/boar
 if (!res.ok) throw new Error('board fetch failed ' + res.status)
 const board = await res.json()
 
-const { boardStore } = await import('../src/store.js')
+const { boardStore, dsStore } = await import('../src/store.js')
 boardStore.board = board
+
+// 方向切换态势（接口缺失时退化为加载骨架，不应导致 SSR 崩溃）
+try {
+  const base = process.env.BOARD_URL ? new URL(process.env.BOARD_URL).origin : 'http://127.0.0.1:8000'
+  const dsRes = await fetch(base + '/api/direction-switch/state')
+  if (dsRes.ok) dsStore.state = await dsRes.json()
+} catch (e) {
+  console.warn('  ! direction-switch state fetch skipped:', e.message)
+}
 
 const RoadDiagram = (await import('../src/components/RoadDiagram.vue')).default
 const Login = (await import('../src/views/Login.vue')).default
@@ -19,6 +28,7 @@ const PermitDetail = (await import('../src/views/PermitDetail.vue')).default
 const FieldBoard = (await import('../src/views/FieldBoard.vue')).default
 const CrewBoard = (await import('../src/views/CrewBoard.vue')).default
 const ReviewBoard = (await import('../src/views/ReviewBoard.vue')).default
+const DirectionSwitch = (await import('../src/views/DirectionSwitch.vue')).default
 const Simulator = (await import('../src/views/Simulator.vue')).default
 
 async function renderView(View, path = '/') {
@@ -58,6 +68,7 @@ for (const [name, View, path] of [
   ['FieldBoard', FieldBoard, '/'],
   ['CrewBoard', CrewBoard, '/'],
   ['ReviewBoard', ReviewBoard, '/'],
+  ['DirectionSwitch', DirectionSwitch, '/direction'],
   ['Simulator', Simulator, '/'],
 ]) {
   try {

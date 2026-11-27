@@ -126,6 +126,11 @@ def seed_baseline(db) -> dict:
         )
 
     db.commit()
+
+    # 方向切换办理的虚构 A/B 场景（A 两车、B 已空、段间门已确认关闭）
+    from .services.direction import seed_direction_switch
+
+    seed_direction_switch(db, reset=False)
     return {"road_id": road.id}
 
 

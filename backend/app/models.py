@@ -8,12 +8,14 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -370,3 +372,267 @@ class OpeningConfirmation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     permits: Mapped[list[Permit]] = relationship(secondary=opening_permit_links)
+
+
+# ==================================================================
+# 方向切换办理（题眼）：A/B 两个可隔离车道段 + 段间门 + 两端入口 + B 支路
+#
+# 这里的状态全部来自“实际关闭回执 / 车辆事件台账 / 现场标志回执”，
+# 绝不只是把许可上的方向字段改一下。所有表均为虚构模拟。
+# ==================================================================
+
+
+class DsOrder(Base):
+    """一次临时车道反向通行办理单（含整条 / 分段两种边界方案）。"""
+
+    __tablename__ = "ds_orders"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(48), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    # 关联的占道许可编号（仅文本引用，方向切换有独立互锁，不改许可方向字段）
+    permit_code: Mapped[str] = mapped_column(String(40), default="")
+
+    # draft 未选择边界方案 / active 办理中 / completed 已恢复 /
+    # canceled_hold 操作员取消但现场保持 / rolling_back 安全回切办理中 /
+    # closed_manual 转人工复核后终结
+    status: Mapped[str] = mapped_column(String(20), default="draft", index=True)
+    # whole 整条切换 / segmented 分段切换
+    strategy: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+    original_direction: Mapped[str] = mapped_column(String(8), default="west")
+    # 请求（计划）方向 east=A→门→B；west=B→门→A（场景初始原方向）
+    requested_direction: Mapped[str] = mapped_column(String(8), default="east")
+
+    # 乐观锁版本：两人同时下发相反方向命令时，只有一个能基于旧版本成功
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    # 阶段栅栏号：清空被推翻 / 取消 / 回切时 +1，旧阶段回执一律 stale_phase
+    phase: Mapped[int] = mapped_column(Integer, default=1)
+    # 虚构模拟时钟（自场景开始经过的“分钟”），用于复现第 1 / 第 6 分钟算例
+    clock_min: Mapped[int] = mapped_column(Integer, default=0)
+
+    connection_rechecked: Mapped[bool] = mapped_column(Boolean, default=False)
+    connection_recheck_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    branch_service_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    full_connected_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completed_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    canceled_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cancel_reason: Mapped[str] = mapped_column(Text, default="")
+    canceled_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+    manual_closed_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    manual_note: Mapped[str] = mapped_column(Text, default="")
+    manual_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    segments: Mapped[list["DsSegment"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan",
+        order_by="DsSegment.position",
+    )
+    devices: Mapped[list["DsDevice"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan",
+        order_by="DsDevice.id",
+    )
+    events: Mapped[list["DsVehicleEvent"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan",
+        order_by="DsVehicleEvent.id",
+    )
+    commands: Mapped[list["DsCommand"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan",
+        order_by="DsCommand.id",
+    )
+    logs: Mapped[list["DsLog"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan",
+        order_by="DsLog.id",
+    )
+
+
+class DsSegment(Base):
+    """A 或 B 可隔离车道段及其占用 / 清空 / 标志方向状态。"""
+
+    __tablename__ = "ds_segments"
+    __table_args__ = (UniqueConstraint("order_id", "code", name="uq_ds_segment_code"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    code: Mapped[str] = mapped_column(String(4))  # A / B
+    name: Mapped[str] = mapped_column(String(128), default="")
+    position: Mapped[int] = mapped_column(Integer, default=0)  # 0=西(A) 1=东(B)
+    chainage_start_m: Mapped[int] = mapped_column(Integer, default=0)
+    chainage_end_m: Mapped[int] = mapped_column(Integer, default=0)
+
+    # 现场标志已确认方向（只有当前阶段成功回执才能改）
+    field_direction: Mapped[str] = mapped_column(String(8), default="west")
+
+    # 事件链路：online / offline（断联 -> 该段保持 unknown，绝不超时归零）
+    feed_state: Mapped[str] = mapped_column(String(8), default="online")
+    # 是否被注入“计数不平”
+    count_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # 占用推导结果（每次事件 / 异常 / 复核后重算并持久化，便于门禁与测试读取）
+    # occupied 有车 / empty_detected 台账平衡为 0 / unknown 缺号·不平·断联
+    occupancy_state: Mapped[str] = mapped_column(String(16), default="occupied")
+    inside_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ledger_balance: Mapped[int] = mapped_column(Integer, default=0)
+    entry_count: Mapped[int] = mapped_column(Integer, default=0)
+    exit_count: Mapped[int] = mapped_column(Integer, default=0)
+    seq_max: Mapped[int] = mapped_column(Integer, default=0)
+    integrity: Mapped[str] = mapped_column(String(16), default="ok")  # ok/gap/imbalance/offline
+
+    # 人工复核清点基准
+    basis: Mapped[str] = mapped_column(String(16), default="ledger")  # ledger/manual
+    manual_base_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    manual_base_event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    manual_valid: Mapped[bool] = mapped_column(Boolean, default=False)
+    manual_note: Mapped[str] = mapped_column(Text, default="")
+    manual_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    manual_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # 清空确认：none / confirmed / overturned；带确认时所处阶段，旧阶段确认不能越锁
+    clear_status: Mapped[str] = mapped_column(String(16), default="none")
+    clear_phase: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    clear_confirmed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    clear_confirmed_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    clear_basis: Mapped[str] = mapped_column(Text, default="")
+    overturn_reason: Mapped[str] = mapped_column(Text, default="")
+    overturned_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    order: Mapped["DsOrder"] = relationship(back_populates="segments")
+
+
+class DsDevice(Base):
+    """两端入口 / 段间门 / B 支路门 / A·B 方向标志等虚构控制设备。"""
+
+    __tablename__ = "ds_devices"
+    __table_args__ = (UniqueConstraint("order_id", "code", name="uq_ds_device_code"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    code: Mapped[str] = mapped_column(String(16))  # ENT_A/ENT_B/GATE_AB/BR_B/SIGN_A/SIGN_B
+    name: Mapped[str] = mapped_column(String(128))
+    # entrance 端入口 / gate 段间门 / branch B独立支路 / sign 方向标志
+    kind: Mapped[str] = mapped_column(String(16))
+    scope: Mapped[str] = mapped_column(String(8), default="")  # A / B / AB
+
+    # barrier 类：open / closed / opening / closing / fault
+    # sign 类：east / west / switching / fault
+    state: Mapped[str] = mapped_column(String(16), default="open")
+    # 最近一次“已确认”的实际状态（区别于已下发未回执的 state）
+    confirmed_state: Mapped[str] = mapped_column(String(16), default="open")
+    pending: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # manual / auto_success / auto_reject（本地模拟器行为）
+    sim_mode: Mapped[str] = mapped_column(String(16), default="auto_success")
+    last_result: Mapped[str] = mapped_column(String(16), default="")
+    last_note: Mapped[str] = mapped_column(Text, default="")
+
+    order: Mapped["DsOrder"] = relationship(back_populates="devices")
+
+
+class DsVehicleEvent(Base):
+    """车辆进 / 出事件台账（追加写，历史实际通行不可回滚抹除）。"""
+
+    __tablename__ = "ds_vehicle_events"
+    __table_args__ = (
+        # 同一运营阶段内，应用到当前互锁的事件序号必须唯一且连续；
+        # stale_phase 事件不占用当前序号空间，故用部分唯一索引。
+        Index(
+            "uq_ds_applied_event_seq",
+            "order_id", "segment_code", "seq",
+            unique=True,
+            postgresql_where=text("disposition = 'applied'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    segment_code: Mapped[str] = mapped_column(String(4), index=True)
+    # 传感器 / 模拟器事件序号（段内单调，缺号即 gap）
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    phase: Mapped[int] = mapped_column(Integer, default=1)
+    # entry 进入 / exit 驶离
+    kind: Mapped[str] = mapped_column(String(8))
+    at_min: Mapped[int] = mapped_column(Integer, default=0)
+    vehicle_ref: Mapped[str] = mapped_column(String(32), default="")
+    # 若为初始在场车辆，记录模拟器计划驶离的模拟分钟，advance 时自动产生 exit
+    planned_exit_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # applied 计入当前阶段占用 / stale_phase 旧阶段事件，只留痕不越锁
+    disposition: Mapped[str] = mapped_column(String(16), default="applied", index=True)
+    source: Mapped[str] = mapped_column(String(24), default="simulator")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    order: Mapped["DsOrder"] = relationship(back_populates="events")
+
+
+class DsCommand(Base):
+    """方向切换互锁流程中下发给虚构设备的指令，带阶段栅栏号。"""
+
+    __tablename__ = "ds_commands"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    command_no: Mapped[str] = mapped_column(String(48), unique=True, index=True)
+    phase: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    device_code: Mapped[str] = mapped_column(String(16), default="")
+    segment_code: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    # close / open / switch_sign / manual_confirm ...
+    action: Mapped[str] = mapped_column(String(24))
+    payload: Mapped[str] = mapped_column(Text, default="")  # 例如目标方向
+    # pending / responded
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    result: Mapped[str] = mapped_column(String(16), default="")  # confirmed / rejected
+    # 标志切换最早可确认的模拟分钟（下发分钟 + 1）
+    ready_at_min: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    responded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    order: Mapped["DsOrder"] = relationship(back_populates="commands")
+    receipts: Mapped[list["DsReceipt"]] = relationship(
+        back_populates="command", cascade="all, delete-orphan"
+    )
+
+
+class DsReceipt(Base):
+    """设备回执。receipt_no 幂等；phase 过期 -> stale_phase，绝不越过当前互锁。"""
+
+    __tablename__ = "ds_receipts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    receipt_no: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    command_id: Mapped[int | None] = mapped_column(ForeignKey("ds_commands.id"), nullable=True)
+    phase: Mapped[int] = mapped_column(Integer, default=1)
+    device_code: Mapped[str] = mapped_column(String(16), default="")
+    segment_code: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    action: Mapped[str] = mapped_column(String(24), default="")
+    result: Mapped[str] = mapped_column(String(16), default="confirmed")
+    # applied 已应用 / duplicate 重复 / stale_phase 旧阶段隔离
+    disposition: Mapped[str] = mapped_column(String(16), default="applied", index=True)
+    source: Mapped[str] = mapped_column(String(24), default="simulator")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    command: Mapped["DsCommand | None"] = relationship(back_populates="receipts")
+
+
+class DsLog(Base):
+    """追加写的办理 / 互锁 / 异常日志，让现场状态始终可解释。"""
+
+    __tablename__ = "ds_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("ds_orders.id"), index=True)
+    at_min: Mapped[int] = mapped_column(Integer, default=0)
+    level: Mapped[str] = mapped_column(String(8), default="info")  # info/success/warn/danger
+    event: Mapped[str] = mapped_column(String(48), default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    actor_name: Mapped[str] = mapped_column(String(64), default="系统")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    order: Mapped["DsOrder"] = relationship(back_populates="logs")

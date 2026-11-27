@@ -14,6 +14,7 @@
         <router-link to="/field">🚧 现场布控确认</router-link>
         <router-link to="/crew">👷 班组进退场</router-link>
         <router-link to="/review">✅ 复核通车</router-link>
+        <router-link to="/direction">🔀 方向切换办理</router-link>
         <router-link to="/simulator">📡 布控模拟器</router-link>
       </nav>
       <div class="side-foot">
